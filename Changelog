@@ -35,6 +35,8 @@ Version 3.14.2
     Cancel and Reset move into a "More" menu of their own, so nothing in the row is cut off. Entering or leaving the
     edit mode moves the focus to Save or to Edit Dashboard, and a widget moved with the arrow keys stays fully visible
     (#6472)
+  * A 4Eyes token that requires only one token accepts the PIN and OTP value of this token in the first request. Before,
+    this request started a challenge that no answer could complete (#6446)
 
 Version 3.14.1
 

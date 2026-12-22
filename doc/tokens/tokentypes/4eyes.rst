@@ -87,6 +87,8 @@ the users - also if the 4eyes token has a PIN. No
 :ref:`policy_challenge_response` policy is needed.
 After this a challenge is sent back, that further tokens need to be entered.
 Every one of the required tokens is entered separately.
+If only one token is required, its OTP PIN and OTP value in the first request
+complete the authentication without a challenge.
 
 .. note:: The 4Eyes Token verifies that unique tokens from each realm are
    used. I.e. if you require 2 tokens from a realm, you can not use the same

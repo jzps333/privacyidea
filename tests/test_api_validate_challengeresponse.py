@@ -1796,9 +1796,9 @@ class FourEyesTokenHelperCheckTestCase(MyApiTestCase):
     def setUp(self) -> None:
         self.setUp_user_realms()
 
-    def _create_foureyes_token(self, count: int) -> None:
+    def _create_foureyes_token(self, count: int, pin: str = "") -> None:
         token = init_token({"type": "4eyes", "4eyes": {self.realm1: {"selected": True, "count": count}},
-                            "serial": "FOUREYES_HELPER"}, user=User("hans", self.realm1))
+                            "serial": "FOUREYES_HELPER", "pin": pin}, user=User("hans", self.realm1))
         self.addCleanup(lambda serial=token.get_serial(): get_tokens(serial=serial) and remove_token(serial))
 
     def _create_helper_token(self, params: dict, user: str = "cornelius", pin: str = "helperpin") -> TokenClass:
@@ -1896,7 +1896,7 @@ class FourEyesTokenHelperCheckTestCase(MyApiTestCase):
             "ocra": {"type": "ocra", "otpkey": self.otp_key, "ocrasuite": "OCRA-1:HOTP-SHA1-6:QA10"},
             "sshkey": {"type": "sshkey", "sshkey": sshkey},
         }
-        self._create_foureyes_token(count=1)
+        self._create_foureyes_token(count=2)
         self.maxDiff = None
         outcomes = {}
         for token_type in sorted(token_parameters) + ["push"]:
@@ -1943,11 +1943,11 @@ class FourEyesTokenHelperCheckTestCase(MyApiTestCase):
                     "credentials sent to the remote server": list(forwarded), "fail counter": fail_counter,
                     "auth counter": auth_counter}
 
-        # The four-eyes token checks a helper credential twice in one request: as a challenge request and as an
-        # authentication. The check has no request context, so no challenge_response policy limits the tokens. The PIN
-        # alone starts a challenge for each helper token that has a challenge mode, and an email or SMS token sends its
-        # message. The PIN with a wrong value raises the fail counter. OCRA and TiQR tokens get no challenge with the
-        # value, so they refuse it like a wrong value.
+        # The four-eyes token requires two tokens, so it checks a helper credential twice in one request: as a challenge
+        # request and as an authentication. The check has no request context, so no challenge_response policy limits
+        # the tokens. The PIN alone starts a challenge for each helper token that has a challenge mode, and an email or
+        # SMS token sends its message. The PIN with a wrong value raises the fail counter. OCRA and TiQR tokens get no
+        # challenge with the value, so they refuse it like a wrong value.
         expected = {token_type: outcome(challenges=2, fail_counter=2, auth_counter=2)
                     for token_type in ("daypassword", "hotp", "indexedsecret", "motp", "ocra", "paper", "pw",
                                        "question", "radius", "registration", "sshkey", "tan", "tiqr", "totp",
@@ -2008,12 +2008,12 @@ class FourEyesTokenHelperCheckTestCase(MyApiTestCase):
                     "resync_via_multichallenge": (resync_via_multichallenge, 20, False)}
         self.addCleanup(lambda: get_policies(name="helper_policy") and delete_policy("helper_policy"))
         self.addCleanup(delete_privacyidea_config, "AutoResync")
-        # is_challenge_request of the four-eyes token checks one helper credential, authenticate checks a list of
-        # them, split by the separator
-        for caller, count in (("is_challenge_request", 1), ("authenticate", 2)):
+        # is_challenge_request of the four-eyes token checks the first of several helper credentials, authenticate
+        # checks all of them, split by the separator
+        for caller, required, count in (("is_challenge_request", 2, 1), ("authenticate", 2, 2), ("authenticate", 1, 1)):
             for policy_name, (set_up_policy, otp_counter, accepted) in policies.items():
-                with self.subTest(caller=caller, policy=policy_name):
-                    self._create_foureyes_token(count=count)
+                with self.subTest(caller=caller, required=required, policy=policy_name):
+                    self._create_foureyes_token(count=required)
                     helper = self._create_helper_token({"type": "hotp", "otpkey": self.otp_key})
                     # The same key with another PIN, so that each credential matches one token
                     other_helper = self._create_helper_token({"type": "hotp", "otpkey": self.otp_key},
@@ -2035,8 +2035,7 @@ class FourEyesTokenHelperCheckTestCase(MyApiTestCase):
                     delete_privacyidea_config("AutoResync")
                     self.assertIsNone(error, error)
                     self.assertEqual([otp_counter + 1 if accepted else 0, count - 1], counters, answer)
-                    if count == 2:
-                        self.assertEqual(accepted, answer["result"]["value"], answer)
+                    self.assertEqual(accepted and count == required, answer["result"]["value"], answer)
                     self.assertEqual(0, helper_challenges, answer)
 
     def test_03_email_helper_after_the_foureyes_pin(self) -> None:
@@ -2077,6 +2076,80 @@ class FourEyesTokenHelperCheckTestCase(MyApiTestCase):
                     remove_token(serial)
                 self.assertIsNone(error, error)
                 self.assertEqual(1, hotp_counter, answer)
+
+    def test_05_one_required_credential_completes_the_first_request(self) -> None:
+        for pin in ("", "foureyespin"):
+            with self.subTest(pin=pin):
+                self._create_foureyes_token(count=1, pin=pin)
+                helper = self._create_helper_token({"type": "hotp", "otpkey": self.otp_key})
+                answer, error = self._foureyes_check("helperpin" + self.first_otp)
+                self.assertIsNone(error, error)
+                self.assertTrue(answer["result"]["value"], answer)
+                self.assertEqual("FOUREYES_HELPER", answer["detail"]["serial"], answer)
+                self.assertNotIn("transaction_id", answer["detail"])
+                self.assertEqual(1, get_one_token(serial=helper.get_serial()).token.count)
+
+                # The same value is used up
+                answer, error = self._foureyes_check("helperpin" + self.first_otp)
+                self.assertIsNone(error, error)
+                self.assertFalse(answer["result"]["value"], answer)
+                self.assertNotIn("transaction_id", answer["detail"])
+                self.assertEqual(1, get_one_token(serial=helper.get_serial()).token.count)
+                self.assertEqual([], get_challenges(serial="FOUREYES_HELPER"))
+                for serial in (helper.get_serial(), "FOUREYES_HELPER"):
+                    remove_token(serial)
+
+    def test_06_wrong_credential_for_one_required_token(self) -> None:
+        self._create_foureyes_token(count=1, pin="foureyespin")
+        helper = self._create_helper_token({"type": "hotp", "otpkey": self.otp_key})
+        for password in ("helperpin000000", "wrongpin" + self.first_otp, self.first_otp,
+                         "foureyespin" + self.first_otp):
+            with self.subTest(password=password):
+                reset_token(helper.get_serial())
+                answer, error = self._foureyes_check(password)
+                self.assertIsNone(error, error)
+                self.assertFalse(answer["result"]["value"], answer)
+                self.assertNotIn("transaction_id", answer["detail"])
+                self.assertEqual([], get_challenges(serial="FOUREYES_HELPER"))
+                self.assertEqual(0, get_one_token(serial=helper.get_serial()).token.count)
+                # The credential is checked once, so the fail counters increase by one
+                self.assertEqual(1, get_one_token(serial="FOUREYES_HELPER").token.failcount)
+                self.assertEqual(1, get_one_token(serial=helper.get_serial()).token.failcount)
+
+    def test_07_one_required_credential_after_the_foureyes_pin(self) -> None:
+        # Without a PIN of the four-eyes token, an empty password starts the challenge
+        for pin in ("", "foureyespin"):
+            with self.subTest(pin=pin):
+                self._create_foureyes_token(count=1, pin=pin)
+                helper = self._create_helper_token({"type": "hotp", "otpkey": self.otp_key})
+                answer, error = self._foureyes_check(pin)
+                self.assertIsNone(error, error)
+                self.assertFalse(answer["result"]["value"], answer)
+                answer, error = self._foureyes_check("helperpin" + self.first_otp, answer["detail"]["transaction_id"])
+                self.assertIsNone(error, error)
+                self.assertTrue(answer["result"]["value"], answer)
+                for serial in (helper.get_serial(), "FOUREYES_HELPER"):
+                    remove_token(serial)
+
+    def test_08_first_of_two_required_credentials_starts_a_challenge(self) -> None:
+        self.setUp_user_realm3()
+        for required, other_realm in ((f"{self.realm1}:2", self.realm1),
+                                      (f"{self.realm1}:1,{self.realm3}:1", self.realm3)):
+            with self.subTest(required=required):
+                init_token({"type": "4eyes", "4eyes": required, "serial": "FOUREYES_HELPER"},
+                           user=User("hans", self.realm1))
+                self._create_helper_token({"type": "hotp", "otpkey": self.otp_key, "serial": "HELPER1"})
+                init_token({"type": "hotp", "otpkey": self.otp_key, "serial": "HELPER2", "pin": "otherpin"},
+                           user=User("cornelius", other_realm))
+                answer, error = self._foureyes_check("helperpin" + self.first_otp)
+                self.assertIsNone(error, error)
+                self.assertFalse(answer["result"]["value"], answer)
+                self.assertEqual(1, get_one_token(serial="HELPER1").token.count)
+                answer, error = self._foureyes_check("otherpin" + self.first_otp, answer["detail"]["transaction_id"])
+                self.assertIsNone(error, error)
+                self.assertTrue(answer["result"]["value"], answer)
+                for serial in ("HELPER1", "HELPER2", "FOUREYES_HELPER"):
+                    remove_token(serial)
 
 
 class OcraValueWithoutChallengeTestCase(MyApiTestCase):
